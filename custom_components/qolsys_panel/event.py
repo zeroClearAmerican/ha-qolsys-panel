@@ -1,11 +1,12 @@
-"""Support for Qolsys Panel Central Scene events."""
+"""Support for Qolsys Panel Central Scene, IP camera and lock activity events."""
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 
 from qolsys_controller import qolsys_controller
 from qolsys_controller.automation.service_central_scene import CentralSceneService
+from qolsys_controller.automation.service_lock import LockService
 from qolsys_controller.enum_qolsys import QolsysNotification
 from qolsys_controller.observable import Event
 
@@ -23,6 +24,66 @@ from .entity import QolsysAutomationDeviceEntity, QolsysIpCameraEntity
 from .types import QolsysPanelConfigEntry
 
 PARALLEL_UPDATES = 0
+
+ZWAVE_HISTORY_URI = (
+    "content://com.qolsys.qolsysprovider.ZDeviceHistoryContentProvider/zwave_history"
+)
+# Not in qolsys-controller yet; a StrEnum member of the same value will match.
+LOCK_HISTORY_EVENT = cast(QolsysNotification, "AUTOMATION_HISTORY_EVENT")
+
+# Substring of the panel's Z-Wave history text -> event type, checked in order.
+# Seen on a Kwikset lock: "Home Security:Tampering, invalid code",
+# "Access Control:Keypad unlock operation", "Access Control:Manual (un)lock operation".
+LOCK_EVENT_TYPES = {
+    "invalid code": "invalid_code",
+    "keypad unlock": "keypad_unlock",
+    "keypad lock": "keypad_lock",
+    "manual unlock": "manual_unlock",
+    "manual lock": "manual_lock",
+    "rf unlock": "remote_unlock",
+    "rf lock": "remote_lock",
+    "auto lock": "auto_lock",
+}
+# Bare state rows the panel adds after every operation; the lock entity has them.
+LOCK_STATE_ROWS = {"locked", "unlocked"}
+
+
+def lock_event_type(text: str) -> str | None:
+    """Map the panel's history text to an event type, or None to skip it."""
+    text = text.strip().lower()
+    if not text or text in LOCK_STATE_ROWS:
+        return None
+    for needle, event_type in LOCK_EVENT_TYPES.items():
+        if needle in text:
+            return event_type
+    return "other"
+
+
+def forward_zwave_history(QolsysPanel: qolsys_controller) -> None:
+    """Notify the automation device of each live Z-Wave history row.
+
+    shortcut: wraps the panel's MQTT handler because qolsys-controller stores
+    these rows without notifying; move into the library and drop this then.
+    Hooked here, not on the table insert, so the startup database dump
+    (which also inserts every stored row) does not replay old events.
+    """
+    panel = QolsysPanel.panel
+    parse = panel.parse_iq2meid_message
+
+    def parse_and_forward(data: dict[str, Any]) -> None:
+        parse(data)
+        if (
+            data.get("eventName") != "dbChanged"
+            or data.get("dbOperation") != "insert"
+            or data.get("uri") != ZWAVE_HISTORY_URI
+        ):
+            return
+        row = data.get("contentValues") or {}
+        device = QolsysPanel.state.automation_device(str(row.get("node_id", "")))
+        if device is not None:
+            device.notify(Event(LOCK_HISTORY_EVENT, device, row))
+
+    panel.parse_iq2meid_message = parse_and_forward  # type: ignore[method-assign]
 
 
 async def async_setup_entry(
@@ -56,6 +117,17 @@ async def async_setup_entry(
                         unique_id,
                     )
                 )
+
+    # One activity event entity per lock (keypad codes, manual/remote operation).
+    for device in QolsysPanel.state.automation_devices:
+        for lock_service in device.service_get_protocol(LockService):  # type: ignore[type-abstract]
+            if lock_service.endpoint == 0:
+                entities.append(
+                    AutomationDeviceLockActivityEvent(
+                        QolsysPanel, device.virtual_node_id, unique_id
+                    )
+                )
+    forward_zwave_history(QolsysPanel)
 
     # One motion and one doorbell (key-press) event entity per IP camera.
     for camera in QolsysPanel.state.ip_cameras:
@@ -131,6 +203,39 @@ class AutomationDeviceCentralSceneEvent(QolsysAutomationDeviceEntity, EventEntit
         self._autdev.unregister(
             QolsysNotification.AUTOMATION_CENTRAL_SCENE_EVENT, self._handle_scene_event
         )
+
+
+class AutomationDeviceLockActivityEvent(QolsysAutomationDeviceEntity, EventEntity):
+    """Lock activity from the panel's Z-Wave history: wrong codes, keypad and manual use."""
+
+    _attr_event_types = [*LOCK_EVENT_TYPES.values(), "other"]
+    _attr_translation_key = "lock_activity"
+
+    def __init__(
+        self, QolsysPanel: qolsys_controller, virtual_node_id: str, unique_id: str
+    ) -> None:
+        """Set up a lock activity event entity."""
+        super().__init__(QolsysPanel, virtual_node_id, unique_id)
+        self._attr_unique_id = f"{self._autdev_unique_id}_lock_activity"
+
+    @callback
+    def _handle_history_event(self, event: Event) -> None:
+        """Fire the Home Assistant event for a lock history row."""
+        text = str(event.data.get("event", ""))
+        if (event_type := lock_event_type(text)) is None:
+            return
+        self._trigger_event(event_type, {"panel_event": text})
+        self.async_write_ha_state()
+
+    async def async_added_to_hass(self) -> None:
+        """Observe lock history rows."""
+        await super().async_added_to_hass()
+        self._autdev.register(LOCK_HISTORY_EVENT, self._handle_history_event)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop observing lock history rows."""
+        await super().async_will_remove_from_hass()
+        self._autdev.unregister(LOCK_HISTORY_EVENT, self._handle_history_event)
 
 
 class QolsysIpCameraMotionEvent(QolsysIpCameraEntity, EventEntity):
